@@ -534,12 +534,15 @@ def coarsen(x, owner, count, coarse, z, contacts, sites=None):
     blocks = _Blocks(x, parts, links, volume)
     clock = math.log(contacts.clock)
     size = np.bincount(z, weights=np.diff(contacts.ptr))
-    packed = np.bincount(z, weights=0.0 * count if contacts.spread is None else count * contacts.spread, minlength=k)
+    has_sites = sites is not None
+    packed = None if has_sites else np.bincount(z, weights=0.0 * count if contacts.spread is None else count * contacts.spread, minlength=k)
     layout = contacts.arrange(z, sites=sites)
+    sites = None
     grain = _native.call_int("fissure_pair_grain")
     generation = list(range(k))
     node = list(range(k))
     members = [[b] for b in range(k)]
+    live_of = list(range(k))
     merges = []
     geometry, tested, exits, everything, pairs = {}, {}, {}, volume.sum(), 0
 
@@ -570,6 +573,8 @@ def coarsen(x, owner, count, coarse, z, contacts, sites=None):
         merges.append((node[i], node[j], 0.0 if margin == 0.0 else margin))
         node[i] = k + len(merges) - 1
         generation[i] = k + len(merges)
+        for prop in members[j]:
+            live_of[prop] = i
         members[i] = members[i] + members[j]
         members[j] = None
         parts[i] = meeting.join(parts[i], parts[j])
@@ -582,29 +587,89 @@ def coarsen(x, owner, count, coarse, z, contacts, sites=None):
         links[j] = links[:, j] = 0.0
 
     def leaking(forest):
-        """The contacts of two blocks that are both open to all others together.
+        """The first contact in forest order whose exits open under the velocity clock.
 
-        Escapes over different contacts add up. A block that leaves quickly over
-        many contacts, each of them narrow, is no population of its own.
+        Escapes over different contacts add up. Pass 1 checks mutually open
+        blocks; if none exist, Pass 2 checks a single open block (under its own
+        crowd bound, spread-capped by its partner, weighted by its closed-target
+        flux share) exiting into its dominant live exit partner.
         """
         fresh = [b for b in range(k) if members[b] is not None and generation[b] not in exits]
-        for b, (residual, conductance, walked_unit, mass) in zip(fresh, layout.mouths([members[b] for b in fresh]).tolist()):
-            # What a walker from anywhere in the block covers inside of it
-            # until it leaves under the velocity clock, in squared lengths,
-            # against the variance of the block: twice as much for any subset
-            # of a product factor regardless of level count.
-            walked = (1.0 - mass / everything) * walked_unit
-            within = (parts[b].trace - packed[members[b]].sum()) / parts[b].count
-            exits[generation[b]] = -math.inf if within <= 0.0 else math.log(2.0 * within / walked) if walked > 0.0 else math.inf
-        found = []
+        if fresh:
+            geom, f_ptr, f_col, f_val = layout.mouth_exits([members[b] for b in fresh])
+            for idx_f, b in enumerate(fresh):
+                walked_unit, mass = float(geom[idx_f, 2]), float(geom[idx_f, 3])
+                var_pi = float(geom[idx_f, 4]) if has_sites else (parts[b].trace - float(packed[members[b]].sum())) / parts[b].count
+                # What a walker from anywhere in the block covers inside of it
+                # until it leaves under the energy-weighted velocity clock, in
+                # squared lengths, against the stationary variance var_pi of the
+                # block: twice as much for any subset of a product factor.
+                if not (var_pi > 0.0 and math.isfinite(var_pi) and math.isfinite(walked_unit)):
+                    away_b = -math.inf
+                else:
+                    walked = (1.0 - mass / everything) * walked_unit
+                    away_b = math.log(2.0) + math.log(var_pi) - math.log(walked) if walked > 0.0 else math.inf
+                p0, p1 = int(f_ptr[idx_f]), int(f_ptr[idx_f + 1])
+                flux_b = list(zip(f_col[p0:p1].tolist(), f_val[p0:p1].tolist()))
+                exits[generation[b]] = (away_b, var_pi, flux_b)
+
+        # Pass 1: mutual exit in strict forest order (one_best).
         for i, j in forest:
-            # Real exits resist better than a crowd that chance makes of the smaller block.
-            margin = min(exits[generation[i]], exits[generation[j]])
+            margin = min(exits[generation[i]][0], exits[generation[j]][0])
             if margin > -math.inf:
                 margin += _crowd(min(parts[i].count, parts[j].count), len(x))
             if margin >= 0.0:
-                found.append((i, j, margin))
-        return found
+                return [(i, j, margin)]
+
+        # Pass 2: one-sided exit into dominant partner with spread cap and closed-target flux share.
+        live_flux = {}
+        open_cache = {}
+
+        def is_open(b):
+            val = open_cache.get(b)
+            if val is None:
+                a_b = exits[generation[b]][0]
+                val = (a_b > -math.inf) and (a_b + _crowd(parts[b].count, len(x)) >= 0.0)
+                open_cache[b] = val
+            return val
+
+        def partner_flux(b):
+            res = live_flux.get(b)
+            if res is None:
+                by_live = {}
+                for prop, val in exits[generation[b]][2]:
+                    h = live_of[prop]
+                    by_live[h] = by_live.get(h, 0.0) + val
+                f_max = max(by_live.values(), default=0.0)
+                res = (by_live, f_max)
+                live_flux[b] = res
+            return res
+
+        for i, j in forest:
+            best_m = -math.inf
+            for s, p in ((i, j), (j, i)):
+                if not is_open(s):
+                    continue
+                a_s, v_s, _ = exits[generation[s]]
+                _, v_p, _ = exits[generation[p]]
+                by_live, f_max = partner_flux(s)
+                f_sp = by_live.get(p, 0.0)
+                if not (f_max > 0.0 and f_sp > 0.0 and f_sp >= f_max * (1.0 - 1e-12)):
+                    continue
+                m_s = a_s + _crowd(parts[s].count, len(x))
+                if v_p > 0.0 and v_s > v_p:
+                    m_s -= math.log(v_s / v_p)
+                if not is_open(p):
+                    closed_sum = sum(val for h, val in sorted(by_live.items()) if not is_open(h))
+                    f_eff = min(1.0, f_sp / closed_sum) if closed_sum > 0.0 else f_sp
+                else:
+                    f_eff = f_sp
+                m_s += math.log(f_eff)
+                if m_s >= 0.0 and m_s > best_m:
+                    best_m = m_s
+            if best_m >= 0.0:
+                return [(i, j, best_m)]
+        return []
 
     def groups():
         """The group of every block."""
@@ -629,8 +694,8 @@ def coarsen(x, owner, count, coarse, z, contacts, sites=None):
                 t, margin = found
                 join(*forest[t], contact(forest, t).meeting, margin)
                 continue
-            # Every single contact shows one. What leaks over all of them
-            # together closes at once, so that no block decides for the next.
+            # Every single contact shows one. Close the strongest open exit
+            # contact before direct contact testing resumes.
             open_ = leaking(forest) if forest else []
             if not open_:
                 break

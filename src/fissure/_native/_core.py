@@ -403,7 +403,8 @@ def _pass(x, owner, count, graph, sites=None):
     coarse = graph.propose()
     proposal = graph.refine(coarse)
     try:
-        return (proposal, *coarsen(x, owner, count, coarse, proposal, graph, sites=sites))
+        return (proposal, *coarsen(x, owner, count, coarse, proposal, graph,
+                                  sites=sites.load() if isinstance(sites, _native.Source) else sites))
     finally:
         for space in (x.blocks, x.store, x.projection):
             if space is not None:
@@ -460,7 +461,11 @@ def _settle(array, index, device, x, owner, count, graph, z, sites_all=None):
             if len(sites) == 1:
                 proposal, label, merges, pairs = np.zeros(1, np.int32), np.zeros(1, np.int32), [], 0
             else:
-                sub_sites = sites_all[sites] if sites_all is not None else None
+                if sites_all is not None:
+                    sub_sites = sites_all.select(sites)
+                    sub_sites.relocate(own.source.origin, own.source.unit, own.source.mean)
+                else:
+                    sub_sites = None
                 proposal, label, pairs, merges, *_ = _pass(own, local, count[sites], graph.among(sites, (unit / own.source.unit) ** 2), sites=sub_sites)
             n, scale = len(rows), own.source.unit / unit
             centre = (own.source.mean * own.source.unit + (own.source.origin - origin)) / unit - mean
@@ -810,10 +815,9 @@ class Fissure:
                 del owner
                 return self._fit_components(array, index, members, component, paged)
 
-        sites_arr = sites.load()
-        proposal, z, tested, merges, links, volume, reach = _pass(x, owner, count, graph, sites=sites_arr)
+        proposal, z, tested, merges, links, volume, reach = _pass(x, owner, count, graph, sites=sites)
         if len(volume) > 1:
-            parts, more = _settle(array, index, self._device_resolved_ == "cuda", x, owner, count, graph, z, sites_all=sites_arr)
+            parts, more = _settle(array, index, self._device_resolved_ == "cuda", x, owner, count, graph, z, sites_all=sites)
             tested += more
             touching = graph.quotient(name(parts, len(z)))[:2]
             z, proposal, merges = assemble(parts, *level(parts, *touching, reach), len(z))
