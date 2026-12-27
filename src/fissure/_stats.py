@@ -322,18 +322,36 @@ class _Contact:
     resolved: float
     reach: object  # evaluated only when nothing else joins the two
 
-    def overlap(self):
+    def overlap(self, dest=1.0):
         chart = 0.0
         if math.isfinite(self.residual):
             unseen = math.log(self.residual) if self.residual > 0.0 else -math.inf
             chart = np.logaddexp(unseen, -self.spread) - math.log1p(self.residual)
         chart -= math.log1p(self.innovation / (1.0 + self.residual))
-        return float(max(self.resolved, chart))
+        resolved = -math.inf if not dest > 0.0 else (self.resolved if dest >= 1.0 else self.resolved + math.log(dest))
+        return float(max(resolved, chart))
+
+    def margin_with(self, dest=1.0):
+        margin = self.base + self.overlap(dest)
+        return margin if margin >= 0.0 else max(margin, min(self.base, 0.0) + self.reach())
 
     @cached_property
     def margin(self):
-        margin = self.base + self.overlap()
-        return margin if margin >= 0.0 else max(margin, min(self.base, 0.0) + self.reach())
+        return self.margin_with(1.0)
+
+
+def _union_exit_share(links, i, j):
+    """Probability that an independent exit from either block lands on the other."""
+    if i == j:
+        return 0.0
+    q_ij = float(links[i].get(j, 0.0))
+    if not q_ij > 0.0:
+        return 0.0
+    ext_i = sum(links[i][t] for t in sorted(links[i]) if t != i and links[i][t] > 0.0)
+    ext_j = sum(links[j][t] for t in sorted(links[j]) if t != j and links[j][t] > 0.0)
+    p_i = min(1.0, max(0.0, q_ij / ext_i)) if ext_i > 0.0 else 0.0
+    p_j = min(1.0, max(0.0, q_ij / ext_j)) if ext_j > 0.0 else 0.0
+    return min(1.0, p_i + p_j - p_i * p_j)
 
 
 def _crowd(m, n):
@@ -861,7 +879,10 @@ def _pair(w, energy, variation, left, right, count):
     readings = _interface(area, voltage, current, volume, mass, 1.0 + residual, area[:n, n:].sum())
     across = w[left][:, right]
     passed = [np.asarray(across.sum(axis=side)).ravel() for side in (1, 0)]
-    return residual, conductance, _passage(*readings, passed, [count[left], count[right]], count[rows].sum()), mass
+    a_rows, b_rows = float(count[left].sum()), float(count[right].sum())
+    total_rows = a_rows + b_rows
+    pair_rows = (4.0 * a_rows * b_rows) / total_rows if (a_rows > 0.0 and b_rows > 0.0 and total_rows > 0.0) else 0.0
+    return residual, conductance, _passage(*readings, passed, [count[left], count[right]], pair_rows), mass
 
 
 def _frontier(links, volume, home):
@@ -980,7 +1001,14 @@ def coarsen(x, dimension, owner, coarse, z, w, energy, variation, clock, spread=
         while True:
             # The strongest contact without an interface goes first.
             forest = list(_frontier(links, volume, home if within else np.zeros(k)))
-            found = next(((i, j, m) for i, j in forest if (m := contact(i, j).margin) >= 0.0), None)
+            found = next(
+                (
+                    (i, j, m)
+                    for i, j in forest
+                    if (m := contact(i, j).margin_with(1.0 if within else _union_exit_share(links, i, j))) >= 0.0
+                ),
+                None,
+            )
             if found is not None:
                 join(*found)
                 continue

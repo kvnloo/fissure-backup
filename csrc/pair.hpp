@@ -618,7 +618,13 @@ class Pair {
       // As many rows as set the passage, to first order in each of them.
       const double passed = by_side(0, 4)[0];
       crossing_ = passed * passed / over_all(0, 5);
-      rows_ = over_all(0, 6);
+      // Harmonic pair total 4ab/(a+b): equals a+b when balanced, bounded by 4 min(a,b) when imbalanced.
+      const auto side_rows = by_side(0, 6);
+      const double total_rows = side_rows[0] + side_rows[1];
+      rows_ = alone_ ? total_rows
+                     : ((side_rows[0] > 0.0 && side_rows[1] > 0.0 && total_rows > 0.0)
+                            ? (4.0 * side_rows[0] * side_rows[1] / total_rows)
+                            : 0.0);
       coarsen();
     }
     const double root = std::sqrt(conductance);
